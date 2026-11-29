@@ -490,14 +490,53 @@ $("importFile").addEventListener("change", (e) => {
   e.target.value = "";
 });
 
+/* Shared team list: the server keeps every mailbox; a team code
+ * (set once, first use) gates it. The code is kept only in this
+ * browser's localStorage. */
+const TEAM_KEY = "emailsaty-team-code-v1";
+async function syncTeam(askIfMissing) {
+  try {
+    const st = await (await fetch(api("/api/team/status"))).json();
+    let code = localStorage.getItem(TEAM_KEY) || "";
+    if (!st.configured) {
+      if (!askIfMissing) return;
+      const c = prompt("اكتب كود الفريق الجديد (6 حروف أو أكتر) عشان القايمة المشتركة تشتغل على كل الأجهزة:");
+      if (!c) return;
+      const r = await fetch(api("/api/team/setup"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: c }) });
+      if (!r.ok) { const d = await r.json().catch(() => ({})); alert(d.error || "خطأ"); return; }
+      code = c.trim(); localStorage.setItem(TEAM_KEY, code);
+    }
+    if (!code) {
+      if (!askIfMissing) return;
+      code = (prompt("اكتب كود الفريق:") || "").trim();
+      if (!code) return;
+    }
+    const r = await fetch(api("/api/team/mailboxes"), { headers: { "x-team-code": code } });
+    if (r.status === 401) { localStorage.removeItem(TEAM_KEY); if (askIfMissing) alert("كود الفريق غلط"); return; }
+    if (!r.ok) return;
+    localStorage.setItem(TEAM_KEY, code);
+    const d = await r.json();
+    let added = 0;
+    for (const m of d.mailboxes || []) {
+      if (saved.some((s) => s.token === m.token)) continue;
+      saved.push({ address: m.address, token: m.token, domain: m.domain || PRIMARY_DOMAIN, lastSeen: 0 });
+      added++;
+    }
+    if (added) { storeSaved(); if (!current) current = saved[saved.length - 1]; renderCurrent(); }
+  } catch { /* offline: keep local list */ }
+}
+
 (async function init() {
   loadSaved();
   current = saved[saved.length - 1] || null;
   await loadDomains();
   renderCurrent();
+  await syncTeam(true);
   pollAll();
   startPolling();
+  setInterval(() => syncTeam(false), 60000);
 })();
+
 </script>
 </body>
 </html>
