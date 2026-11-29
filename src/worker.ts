@@ -45,6 +45,12 @@ function getDomains(env: Env): string[] {
 
 /** Constant-time string comparison, so the ingest secret is not
  *  leaked through timing. Plain equality would also work; this is cheap. */
+async function hashCode(code: string): Promise<string> {
+  const data = new TextEncoder().encode("emailsaty-team:" + code);
+  const buf = await crypto.subtle.digest("SHA-256", data);
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 function secretsEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -308,6 +314,40 @@ export default {
     // GET /api/health
     if (request.method === "GET" && path === "/api/health") {
       return json({ ok: true, service: "emailsaty", owner_only: true });
+    }
+
+    // ---- Team shared list (code-gated) ----
+    // GET /api/team/status -> { configured }
+    // POST /api/team/setup { code } -> sets the team code once (only while unset)
+    // GET /api/team/mailboxes (header x-team-code) -> every mailbox + token
+    if (path.startsWith("/api/team/")) {
+      await env.DB.prepare(
+        "CREATE TABLE IF NOT EXISTS team_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+      ).run();
+      const row = (await env.DB.prepare("SELECT value FROM team_settings WHERE key = 'code_hash'").first()) as { value: string } | null;
+      if (request.method === "GET" && path === "/api/team/status") {
+        return json({ ok: true, configured: !!row });
+      }
+      if (request.method === "POST" && path === "/api/team/setup") {
+        if (row) return error("team code already set", 409);
+        let b: { code?: string } = {};
+        try { b = (await request.json()) as typeof b; } catch { return error("invalid JSON body", 400); }
+        const code = (b.code ?? "").trim();
+        if (code.length < 6) return error("code must be at least 6 characters", 400);
+        await env.DB.prepare("INSERT OR IGNORE INTO team_settings (key, value) VALUES ('code_hash', ?)")
+          .bind(await hashCode(code)).run();
+        return json({ ok: true }, 201);
+      }
+      if (request.method === "GET" && path === "/api/team/mailboxes") {
+        if (!row) return error("team code not set", 403);
+        const given = await hashCode((request.headers.get("x-team-code") ?? "").trim());
+        if (!secretsEqual(given, row.value)) return error("wrong team code", 401);
+        const rows = await env.DB.prepare(
+          "SELECT address, token, domain FROM mailboxes ORDER BY created_at ASC",
+        ).all();
+        return json({ ok: true, mailboxes: rows.results ?? [] });
+      }
+      return error("not found", 404);
     }
 
     // POST /api/mailboxes { login?, domain } -> { address, token }
