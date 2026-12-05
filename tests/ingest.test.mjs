@@ -149,3 +149,105 @@ test("POST /api/ingest extracts the code itself when code is missing", async () 
   const inbox = await (await worker.fetch(req(`https://x/api/mailboxes/${created.token}/messages`), e)).json();
   assert.equal(inbox.messages[0].code, "112233");
 });
+
+// --- Telegram alert card ---------------------------------------------
+// The ingest path (the live receiving route via the relay Worker) must
+// ping the owner with an HTML card; without a bot token it stays silent.
+
+test("ingest sends a Telegram card with details when a bot token is set", async () => {
+  const e = env();
+  e.TELEGRAM_BOT_TOKEN = "test-bot-token";
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => { calls.push({ url: String(url), init }); return new Response('{"ok":true}', { status: 200 }); };
+  try {
+    await worker.fetch(
+      req("https://x/api/mailboxes", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ login: "cardbox", domain: "mail.elkabsula.site" }) }),
+      e,
+    );
+    const res = await worker.fetch(
+      req("https://x/api/ingest", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-ingest-secret": SECRET },
+        body: JSON.stringify({ ...ingestBody, to: "cardbox@mail.elkabsula.site", sender: "Noreply <noreply@some-site.com>", subject: "Your <code> is here", code: "445566" }),
+      }),
+      e,
+    );
+    assert.equal(res.status, 201);
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].url.includes("https://api.telegram.org/bottest-bot-token/sendMessage"));
+    const payload = JSON.parse(calls[0].init.body);
+    assert.equal(payload.chat_id, "736161596");
+    assert.equal(payload.parse_mode, "HTML");
+    assert.equal(payload.disable_web_page_preview, true);
+    // Card carries the details, HTML-escaped.
+    assert.match(payload.text, /رسالة جديدة/);
+    assert.match(payload.text, /<code>cardbox@mail\.elkabsula\.site<\/code>/);
+    assert.match(payload.text, /445566/);
+    assert.match(payload.text, /&lt;code&gt;/); // subject markup escaped
+    assert.ok(!payload.text.includes("Your <code> is here"));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("ingest stays silent without a bot token, and mail is still stored", async () => {
+  const e = env(); // no TELEGRAM_BOT_TOKEN
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => { calls.push(url); return new Response('{"ok":true}', { status: 200 }); };
+  try {
+    const created = await (await worker.fetch(
+      req("https://x/api/mailboxes", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ login: "quietbox", domain: "mail.elkabsula.site" }) }),
+      e,
+    )).json();
+    const res = await worker.fetch(
+      req("https://x/api/ingest", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-ingest-secret": SECRET },
+        body: JSON.stringify({ ...ingestBody, to: "quietbox@mail.elkabsula.site" }),
+      }),
+      e,
+    );
+    assert.equal(res.status, 201);
+    assert.equal(calls.length, 0);
+    const inbox = await (await worker.fetch(req(`https://x/api/mailboxes/${created.token}/messages`), e)).json();
+    assert.equal(inbox.messages.length, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("Telegram HTML rejection falls back to plain text, never loses the alert", async () => {
+  const e = env();
+  e.TELEGRAM_BOT_TOKEN = "test-bot-token";
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push(JSON.parse(init.body));
+    return calls.length === 1
+      ? new Response('{"ok":false,"description":"Bad Request: can\'t parse entities"}', { status: 400 })
+      : new Response('{"ok":true}', { status: 200 });
+  };
+  try {
+    await worker.fetch(
+      req("https://x/api/mailboxes", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ login: "fallbackbox", domain: "mail.elkabsula.site" }) }),
+      e,
+    );
+    await worker.fetch(
+      req("https://x/api/ingest", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-ingest-secret": SECRET },
+        body: JSON.stringify({ ...ingestBody, to: "fallbackbox@mail.elkabsula.site" }),
+      }),
+      e,
+    );
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].parse_mode, "HTML");
+    assert.equal(calls[1].parse_mode, undefined); // plain-text retry
+    assert.match(calls[1].text, /fallbackbox@mail\.elkabsula\.site/);
+    assert.ok(!calls[1].text.includes("<b>"));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
