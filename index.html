@@ -111,6 +111,8 @@
     padding: 4px 12px; border-radius: 8px; font-weight: 700; font-size: 18px;
     letter-spacing: .06em; margin-top: 8px;
   }
+  button.code { border: none; cursor: pointer; font-family: inherit; }
+  button.code:active { transform: scale(.96); }
   .muted { color: var(--muted); font-size: 13px; line-height: 1.7; }
   .empty { text-align: center; padding: 28px 12px; color: var(--muted); }
   .empty .big { font-size: 34px; display: block; margin-bottom: 8px; }
@@ -214,6 +216,32 @@ let pollTimer = null;
 let unread = {};         // token -> count of messages newer than lastSeen
 
 const $ = (id) => document.getElementById(id);
+
+/* One-tap copy with immediate feedback. navigator.clipboard needs a
+ * secure context and can still reject; the hidden-textarea fallback
+ * keeps the button working there. The button shows the result at once
+ * so a tap never feels dead. */
+async function copyNow(text, btnEl) {
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; }
+  catch {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.focus(); ta.select();
+      ok = document.execCommand("copy");
+      ta.remove();
+    } catch { ok = false; }
+  }
+  if (btnEl) {
+    if (!btnEl.dataset.label) btnEl.dataset.label = btnEl.textContent;
+    btnEl.textContent = ok ? "✓ اتنسخ" : "اتعذر النسخ";
+    clearTimeout(btnEl._copyT);
+    btnEl._copyT = setTimeout(() => { btnEl.textContent = btnEl.dataset.label; }, 1600);
+  }
+  return ok;
+}
 
 function loadSaved() {
   try { saved = JSON.parse(localStorage.getItem("emailsaty-saved-v1") || "[]"); }
@@ -340,8 +368,15 @@ function renderMessageList(messages) {
     s.textContent = (m.sender || "") + " — " + (m.received_at || "");
     div.append(b, s);
     if (m.code) {
-      const c = document.createElement("span");
-      c.className = "code"; c.textContent = m.code;
+      const c = document.createElement("button");
+      c.type = "button";
+      c.className = "code";
+      c.title = "اضغط لنسخ الكود فورًا";
+      c.textContent = m.code + " 📋";
+      c.addEventListener("click", (e) => {
+        e.stopPropagation(); // copy without opening the message
+        copyNow(m.code, c);
+      });
       div.appendChild(document.createElement("br"));
       div.appendChild(c);
     }
@@ -457,13 +492,13 @@ $("btnCreateCustom").addEventListener("click", () => {
   if (!login) { alert("اكتب اسم مخصص الأول."); return; }
   createMailbox(login);
 });
-$("btnCopy").addEventListener("click", async () => {
+$("btnCopy").addEventListener("click", () => {
   if (!current) return;
-  try { await navigator.clipboard.writeText(current.address); } catch { /* clipboard may be unavailable */ }
+  copyNow(current.address, $("btnCopy"));
 });
-$("btnCopyCode").addEventListener("click", async () => {
+$("btnCopyCode").addEventListener("click", () => {
   const code = $("msgCode").textContent;
-  if (code && code !== "—") { try { await navigator.clipboard.writeText(code); } catch {} }
+  if (code && code !== "—") copyNow(code, $("btnCopyCode"));
 });
 $("btnRefresh").addEventListener("click", refreshInbox);
 $("btnCloseMsg").addEventListener("click", () => { $("messageCard").hidden = true; currentMsgId = null; });
