@@ -69,7 +69,7 @@ function secretsEqual(a: string, b: string): boolean {
  * addresses are NOT auto-created, so a stray relay cannot fill D1
  * with mailboxes nobody owns.
  */
-async function handleIngest(request: Request, env: Env): Promise<Response> {
+async function handleIngest(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   if (!env.INGEST_SECRET) return error("ingest not configured", 500);
   const headerSecret = request.headers.get("x-ingest-secret") ?? "";
   if (!secretsEqual(headerSecret, env.INGEST_SECRET)) {
@@ -118,6 +118,18 @@ async function handleIngest(request: Request, env: Env): Promise<Response> {
   await env.DB.prepare("UPDATE mailboxes SET last_seen_at = ? WHERE address = ?")
     .bind(receivedAt, address)
     .run();
+  // Telegram alert lives on the ingest path too: this is the live
+  // receiving route (relay Worker), and mail must ping the owner here,
+  // not only in the email() fallback.
+  if (mailbox.telegram_chat_id) {
+    const p = notifyTelegram(
+      env,
+      mailbox.telegram_chat_id,
+      telegramCard(address, body.sender, subject, code, receivedAt, bodyText),
+    );
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(p);
+    else await p.catch(() => {});
+  }
   return json({ ok: true, id }, 201);
 }
 
@@ -143,35 +155,63 @@ async function notifyTelegram(
   text: string,
 ): Promise<void> {
   if (!env.TELEGRAM_BOT_TOKEN || !chatId) return;
+  const send = (payload: Record<string, unknown>) =>
+    fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
   try {
-    await fetch(
-      `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ chat_id: chatId, text }),
-      },
-    );
+    const r = await send({
+      chat_id: chatId,
+      text,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+    });
+    if (!r.ok) {
+      // Bad markup must never silence the alert: retry as plain text.
+      await send({ chat_id: chatId, text: stripTags(text) });
+    }
   } catch {
     // Notification failure must never lose the stored email.
   }
 }
 
-function telegramText(
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"]/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c] as string,
+  );
+}
+
+function stripTags(s: string): string {
+  return s.replace(/<[^>]*>/g, "");
+}
+
+/** The alert as a card: address, sender, subject, time, the verification
+ *  code in copy-friendly monospace, and a short body snippet. */
+function telegramCard(
   address: string,
   sender: string,
   subject: string,
   code: string | null,
+  receivedAt: string,
+  bodyText: string,
 ): string {
+  const when = receivedAt ? receivedAt.replace("T", " ").slice(0, 16) + " UTC" : "";
+  const snippet = bodyText.replace(/\s+/g, " ").trim().slice(0, 220);
   const lines = [
-    "📩 رسالة جديدة على إيميلك المؤقت",
-    `إلى: ${address}`,
-    `من: ${sender || "—"}`,
-    `الموضوع: ${subject || "—"}`,
+    "<b>📧 رسالة جديدة — emailsaty</b>",
+    `<b>إلى:</b> <code>${escapeHtml(address)}</code>`,
+    `<b>من:</b> ${escapeHtml(sender || "—")}`,
+    `<b>الموضوع:</b> ${escapeHtml(subject || "—")}`,
   ];
-  if (code) lines.push(`🔑 كود التحقق: ${code}`);
+  if (when) lines.push(`<b>الوقت:</b> ${escapeHtml(when)}`);
+  if (code) lines.push(`<b>🔑 كود التحقق:</b> <code>${escapeHtml(code)}</code>`);
+  if (snippet) lines.push(`<blockquote>${escapeHtml(snippet)}</blockquote>`);
   return lines.join("\n");
 }
+
+
 
 interface MailboxRow {
   address: string;
@@ -289,21 +329,21 @@ export default {
         notifyTelegram(
           env,
           mailbox.telegram_chat_id,
-          telegramText(mailbox.address, parsed.from || message.from, parsed.subject, result.code),
+          telegramCard(mailbox.address, parsed.from || message.from, parsed.subject, result.code, new Date().toISOString(), parsed.bodyText || ""),
         ),
       );
     }
   },
 
   /** HTTP API entry point. */
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return json({ ok: true });
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
     // POST /api/ingest — relay-only (see handleIngest above).
     if (request.method === "POST" && path === "/api/ingest") {
-      return handleIngest(request, env);
+      return handleIngest(request, env, ctx);
     }
 
     // GET /api/domains — the free domains this service receives for.
